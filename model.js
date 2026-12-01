@@ -254,6 +254,7 @@ export function findConflicts(outbox, serverEntries) {
         localValue: item.value,
         remoteValue: server.value,
         remoteTs: server.ts,
+        remoteWho: server.who,
       });
     }
   }

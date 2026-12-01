@@ -265,6 +265,12 @@ function renderDayScreen() {
         : `Всем ${state.normHours} ч`;
   el("fill-all-eight").textContent = fillLabel;
 
+  // Очистка по тому же фильтру «Оклад/Сдельная». В выходной (воскресенье) править может только
+  // мастер — табельщику кнопка не показывается (сервер тоже отклонит запись).
+  el("clear-all").classList.toggle("hidden", isViewer() || (sunday && isTimekeeper()));
+  el("clear-all").textContent =
+    state.paySystemFilter === "оклад" ? "Очистить окладным" : state.paySystemFilter === "сдельная" ? "Очистить сдельщикам" : "Очистить всем";
+
   const list = el("day-list");
   list.innerHTML = "";
 
@@ -482,6 +488,8 @@ function openSheet(tabNum, dateKey) {
   // Список и так отфильтрован под роль (activeEmployees()), это доп. защита на случай
   // прямого вызова в обход отфильтрованного списка — сервер всё равно отклонит запись.
   if (isTimekeeper() && emp.paySystem !== "сдельная") return;
+  // Выходные (воскресенья) редактирует только мастер/админ.
+  if (isTimekeeper() && model.isSunday(dateKey)) return;
   state.sheetTarget = { tabNum, dateKey };
 
   const monthKey = dateKey.slice(0, 7);
@@ -597,6 +605,36 @@ async function fillAllEight() {
   renderAll();
 }
 
+// Очищает отметки дня у всех сотрудников текущего списка (он уже учитывает фильтр и роль).
+async function clearAll() {
+  if (isViewer()) return;
+  const d = state.currentDate;
+  const dateKey = model.toDateKey(d.getFullYear(), d.getMonth() + 1, d.getDate());
+  if (isTimekeeper() && model.isSunday(dateKey)) return;
+  const monthKey = monthKeyOf(d);
+  const journal = effectiveJournalForMonth(monthKey);
+  const targets = activeEmployees().filter((emp) => !model.isEmptyValue(model.getCellValue(journal, dateKey, emp.tabNum)));
+  if (targets.length === 0) {
+    showToast("Нечего очищать");
+    return;
+  }
+  if (!confirm(`Очистить отметки за ${dateKey} у сотрудников: ${targets.length}?`)) return;
+
+  const cached = state.monthCache.get(monthKey) || { entries: [] };
+  for (const emp of targets) {
+    const baseline = cached.entries.filter((e) => e.date === dateKey && e.tabNum === emp.tabNum).pop();
+    const pending = state.outbox.find((r) => r.date === dateKey && r.id === emp.tabNum);
+    if (pending) {
+      await queue.removeFromOutbox(pending.uuid);
+      state.outbox = state.outbox.filter((r) => r.uuid !== pending.uuid);
+    }
+    const record = api.makeRecord(dateKey, emp.tabNum, "", baseline ? baseline.ts : undefined);
+    await queue.enqueue(record);
+    state.outbox.push(record);
+  }
+  renderAll();
+}
+
 async function checkConflicts() {
   const months = [...new Set(state.outbox.map((r) => r.date.slice(0, 7)))];
   let serverEntries = [];
@@ -623,7 +661,7 @@ function showConflictSheet(conflicts) {
       const emp = state.employees.find((e) => e.tabNum === c.tabNum);
       return `
         <div class="sheet__title" style="margin-bottom:4px">${escapeHtml(emp ? emp.name : "Таб. №" + c.tabNum)} · ${c.date}</div>
-        <p class="settings-note">В таблице уже записано значение новее того, что вы видели при загрузке.</p>
+        <p class="settings-note">В таблице уже записано значение новее того, что вы видели при загрузке${c.remoteWho ? " (записал: " + escapeHtml(String(c.remoteWho)) + ")" : ""}.</p>
         <div class="sheet__grid" style="grid-template-columns:1fr 1fr">
           <button class="sheet__btn keep-local" data-uuid="${c.uuid}">Моё: ${escapeHtml(String(c.localValue))}</button>
           <button class="sheet__btn accept-remote" data-uuid="${c.uuid}" data-value="${escapeHtml(String(c.remoteValue))}">Из таблицы: ${escapeHtml(String(c.remoteValue))}</button>
@@ -741,6 +779,7 @@ function wireStaticEvents() {
   el("nav-prev").addEventListener("click", () => changeDay(-1));
   el("nav-next").addEventListener("click", () => changeDay(1));
   el("fill-all-eight").addEventListener("click", fillAllEight);
+  el("clear-all").addEventListener("click", clearAll);
 
   document.querySelectorAll("nav.bottom-nav button").forEach((btn) => {
     btn.addEventListener("click", () => switchScreen(btn.dataset.screen));

@@ -10,6 +10,7 @@ var SHEET_JOURNAL = "Журнал";
 var SHEET_TABEL = "Табель";
 var SHEET_HARMFUL = "Вредники";
 var SHEET_ORDERS = "Наряды";
+var SHEET_PRICES = "Цены";
 var SHEET_OLD = "Октябрь(Объем)";
 var SHEET_ARCHIVE_SOURCE = "Архив_исходный";
 
@@ -31,7 +32,7 @@ var NORM_HOURS = 8;
 var MILK_LITERS_PER_DAY = 0.3; // литров молока за каждый отработанный день (как в исходных «Вредники»)
 var ORDERS_MIN_ROWS = 50; // строк в «Нарядах» по умолчанию; если в данных больше — таблица растёт
 var ORDERS_CAP = 400; // максимум строк с формулами в «Нарядах»
-var ORDERS_SOURCE_ID = "1qlp65ur6bxked5niY2O0Zn1Awh7vHmdBSmIv20G93TE"; // файл с данными нарядов (листы January..December)
+var ORDERS_SOURCE_ID = "1qlp65ur6bxked5niY2O0Zn1Awh7vHmdBSmIv20G93TE"; // файл с данными нарядов (листы вида December_2026)
 var SCHEDULE_5 = "5-дневная";
 var SCHEDULE_6 = "6-дневная";
 var SHIFT_HOURS = 8; // длина рабочего дня по графику
@@ -63,10 +64,12 @@ function onOpen() {
   SpreadsheetApp.getUi()
     .createMenu("Табель")
     .addItem("Сохранить месяц в архив", "archiveCurrentMonth")
+    .addItem("Сохранить другой месяц в архив", "archiveOtherMonth")
     .addItem("Пересоздать форму", "rebuildTabelSheet")
     .addItem("Обновить «Вредники»", "rebuildHarmfulSheet")
     .addItem("Пересоздать наряды", "rebuildOrdersSheet")
     .addItem("Обновить рамку нарядов", "refreshOrdersLayout")
+    .addItem("Обновить заказчиков (цены)", "syncCustomers")
     .addToUi();
   try {
     refreshOrdersLayout(); // подогнать рамку «Нарядов» под текущее число строк данных
@@ -83,6 +86,7 @@ function setupSheets() {
 
   renameOldSheetToArchive(ss, log);
   ensureParamsSheet(ss, log);
+  ensurePricesSheet(ss, log);
   var employeesCreated = ensureEmployeesSheet(ss, log);
   ensureCodesSheet(ss, log);
   ensureJournalSheet(ss, log);
@@ -299,7 +303,9 @@ function resetSheet(sheet) {
 
 function rebuildTabelSheet() {
   var ss = SpreadsheetApp.getActiveSpreadsheet();
+  if (!confirmArchiveBeforeRebuild(ss, "«Табеля» и «Нарядов»")) return;
   ensureParamsSheet(ss);
+  ensurePricesSheet(ss);
   var tabel = ss.getSheetByName(SHEET_TABEL) || ss.insertSheet(SHEET_TABEL);
   var orders = ss.getSheetByName(SHEET_ORDERS) || ss.insertSheet(SHEET_ORDERS);
   resetSheet(tabel);
@@ -307,17 +313,92 @@ function rebuildTabelSheet() {
   buildOrdersSheet(orders);
   buildTabelSheet(tabel);
   moveOrdersNextToTabel(ss);
+  syncCustomers(true);
   ss.toast("Листы «Табель» и «Наряды» пересобраны.");
 }
 
 function rebuildOrdersSheet() {
   var ss = SpreadsheetApp.getActiveSpreadsheet();
+  if (!confirmArchiveBeforeRebuild(ss, "«Нарядов»")) return;
   ensureParamsSheet(ss);
+  ensurePricesSheet(ss);
   var orders = ss.getSheetByName(SHEET_ORDERS) || ss.insertSheet(SHEET_ORDERS);
   resetSheet(orders);
   buildOrdersSheet(orders);
   moveOrdersNextToTabel(ss);
+  syncCustomers(true);
   ss.toast("Лист «Наряды» пересобран.");
+}
+
+// ===================== лист «Цены» (цена за кг по заказчикам) =====================
+
+/**
+ * Лист «Цены»: столбец A — заказчики из файла данных нарядов (подтягиваются в «Наряды»,
+ * столбец L, и дописываются сюда командой «Обновить заказчиков»), столбец B — цена за кг,
+ * которую вводят вручную. «Наряды» берут цену отсюда по названию заказчика.
+ * Существующие цены никогда не перезаписываются.
+ */
+function ensurePricesSheet(ss, log) {
+  ss = ss || SpreadsheetApp.getActiveSpreadsheet();
+  var existing = ss.getSheetByName(SHEET_PRICES);
+  if (existing) {
+    if (log) log.push('Лист "' + SHEET_PRICES + '" уже существует — пропуск.');
+    return existing;
+  }
+  var sheet = ss.insertSheet(SHEET_PRICES);
+  sheet.getRange("A1:B1").setValues([["Заказчик", "Цена за кг, тенге"]]).setFontWeight("bold");
+  sheet.getRange("D1").setValue("Заказчики добавляются командой «Табель → Обновить заказчиков». Цену за кг вписывайте в жёлтые ячейки — «Наряды» берут её отсюда.")
+    .setFontColor("#888888");
+  sheet.getRange("B2:B1000").setBackground("#FFFFCC").setNumberFormat("#,##0.00").setHorizontalAlignment("right");
+  sheet.setFrozenRows(1);
+  sheet.setColumnWidth(1, 380);
+  sheet.setColumnWidth(2, 150);
+  applyDefaultFont(sheet);
+  if (log) log.push('Лист "' + SHEET_PRICES + '" создан.');
+  return sheet;
+}
+
+/**
+ * Дописывает в «Цены» новых заказчиков из «Нарядов» (L9:L), сохраняя введённые цены, и
+ * сортирует список по алфавиту. quiet=true — без сообщений (вызов из пересборки).
+ */
+function syncCustomers(quiet) {
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var orders = ss.getSheetByName(SHEET_ORDERS);
+  var prices = ensurePricesSheet(ss);
+  if (!orders) return;
+  SpreadsheetApp.flush();
+  var raw = orders.getRange(9, 12, ORDERS_CAP, 1).getValues();
+  var known = {};
+  var lastRow = prices.getLastRow();
+  if (lastRow >= 2) {
+    prices.getRange(2, 1, lastRow - 1, 1).getValues().forEach(function (r) {
+      if (String(r[0]).trim()) known[String(r[0]).trim()] = true;
+    });
+  }
+  var added = [];
+  raw.forEach(function (r) {
+    var v = r[0];
+    if (typeof v !== "string") return; // пусто или ошибка IMPORTRANGE
+    v = v.trim();
+    if (v && !known[v]) {
+      known[v] = true;
+      added.push([v]);
+    }
+  });
+  if (added.length) {
+    prices.getRange(lastRow + 1, 1, added.length, 1).setValues(added);
+    var n = prices.getLastRow() - 1;
+    prices.getRange(2, 1, n, 2).sort(1);
+  }
+  var msg = added.length
+    ? "Добавлено заказчиков: " + added.length + ". Впишите цены на листе «" + SHEET_PRICES + "»."
+    : "Новых заказчиков нет.";
+  if (!quiet) {
+    ss.toast(msg);
+  } else if (added.length) {
+    ss.toast(msg);
+  }
 }
 
 /**
@@ -759,19 +840,93 @@ function columnToLetter(column) {
 // ===================== архив месяца =====================
 
 function archiveCurrentMonth() {
+  var res = archiveMonth(SpreadsheetApp.getActiveSpreadsheet());
+  SpreadsheetApp.getUi().alert(res.message);
+}
+
+/**
+ * Архивирует не текущий, а указанный месяц (например, потерянный при пересоздании формы):
+ * временно подставляет его в AN11 «Табеля», ждёт пересчёта «Табеля»/«Нарядов», сохраняет
+ * архив и возвращает прежний месяц. Часы берутся из «Журнала», данные нарядов — из файла данных.
+ */
+function archiveOtherMonth() {
   var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var ui = SpreadsheetApp.getUi();
   var sheet = ss.getSheetByName(SHEET_TABEL);
   if (!sheet) {
-    SpreadsheetApp.getUi().alert('Лист "' + SHEET_TABEL + '" не найден.');
+    ui.alert('Лист "' + SHEET_TABEL + '" не найден.');
     return;
   }
+  var ask = ui.prompt("Архив другого месяца", "Введите месяц в формате ММ.ГГГГ (например, 11.2026):", ui.ButtonSet.OK_CANCEL);
+  if (ask.getSelectedButton() !== ui.Button.OK) return;
+  var m = /^\s*(\d{1,2})\.(\d{4})\s*$/.exec(ask.getResponseText());
+  if (!m || Number(m[1]) < 1 || Number(m[1]) > 12) {
+    ui.alert("Неверный формат. Нужно ММ.ГГГГ, например 11.2026.");
+    return;
+  }
+  var cell = sheet.getRange("AN11");
+  var original = cell.getValue();
+  // Полдень UTC — как в buildTabelSheet и в «Журнале»: иначе формулы не найдут записи за день.
+  var target = new Date(m[2] + "-" + ("0" + m[1]).slice(-2) + "-01T12:00:00Z");
+  if (original instanceof Date && original.getTime() === target.getTime()) {
+    archiveCurrentMonth(); // это и есть текущий месяц
+    return;
+  }
+  var message;
+  try {
+    cell.setValue(target);
+    SpreadsheetApp.flush();
+    Utilities.sleep(4000); // IMPORTRANGE в «Нарядах» подтягивает лист нового месяца не мгновенно
+    SpreadsheetApp.flush();
+    var orders = ss.getSheetByName(SHEET_ORDERS);
+    var warn = "";
+    if (orders && orders.getRange("K3").getValue() === 0) {
+      warn = '\n\nВнимание: данные нарядов за этот месяц не подтянулись (лист "' + orders.getRange("G5").getValue() + '" в файле данных не найден или нет доступа) — «Наряды_…» будут пустыми.';
+    }
+    message = archiveMonth(ss).message + warn;
+  } finally {
+    cell.setValue(original);
+    SpreadsheetApp.flush();
+  }
+  ui.alert(message);
+}
+
+/**
+ * Перед пересозданием «Табеля»/«Нарядов» спрашивает, сохранить ли текущий месяц в архив
+ * (иначе данные месяца теряются). Возвращает false, если пользователь отменил пересоздание.
+ */
+function confirmArchiveBeforeRebuild(ss, what) {
+  var ui = SpreadsheetApp.getUi();
+  var answer = ui.alert(
+    "Сохранить месяц в архив?",
+    "Перед пересозданием " + what + " сохранить текущий месяц в архив (скрытые листы «Табель_…» и «Наряды_…»)?\n\n" +
+    "«Да» — сохранить и пересоздать.\n«Нет» — пересоздать без сохранения (данные текущего месяца будут потеряны).\n«Отмена» — ничего не делать.",
+    ui.ButtonSet.YES_NO_CANCEL
+  );
+  if (answer === ui.Button.CANCEL || answer === ui.Button.CLOSE) return false;
+  if (answer === ui.Button.YES) {
+    var res = archiveMonth(ss);
+    if (!res.ok) {
+      var go = ui.alert("Архив не сохранён", res.message + "\n\nВсё равно пересоздать?", ui.ButtonSet.YES_NO);
+      if (go !== ui.Button.YES) return false;
+    } else {
+      ss.toast(res.message);
+    }
+  }
+  return true;
+}
+
+// Сохраняет текущий месяц в скрытые листы. ok=false — не сохранено (message объясняет почему).
+function archiveMonth(ss) {
+  var sheet = ss.getSheetByName(SHEET_TABEL);
+  if (!sheet) return { ok: false, message: 'Лист "' + SHEET_TABEL + '" не найден.' };
   var firstDay = sheet.getRange("AN11").getValue();
+  if (!(firstDay instanceof Date)) return { ok: false, message: "В «Табеле» (AN11) нет даты месяца." };
   var monthNames = ["Январь", "Февраль", "Март", "Апрель", "Май", "Июнь", "Июль", "Август", "Сентябрь", "Октябрь", "Ноябрь", "Декабрь"];
   var name = "Табель_" + monthNames[firstDay.getMonth()] + "_" + firstDay.getFullYear();
 
   if (ss.getSheetByName(name)) {
-    SpreadsheetApp.getUi().alert('Лист "' + name + '" уже существует.');
-    return;
+    return { ok: false, message: 'Лист "' + name + '" уже существует — месяц уже в архиве.' };
   }
 
   var copy = sheet.copyTo(ss);
@@ -796,7 +951,7 @@ function archiveCurrentMonth() {
     archivedNames.push('"' + ordersName + '"');
   }
 
-  SpreadsheetApp.getUi().alert('Месяц сохранён в скрытые листы ' + archivedNames.join(", ") + '. Открыть их можно через "Вид → Скрытые листы".');
+  return { ok: true, message: 'Месяц сохранён в скрытые листы ' + archivedNames.join(", ") + '. Открыть их можно через "Вид → Скрытые листы".' };
 }
 
 // ===================== «Наряды» и «Вредники» =====================
@@ -804,10 +959,11 @@ function archiveCurrentMonth() {
 /**
  * Лист «Наряды» — «Объем выполненных работ». Строки (название из столбца B, вес из D)
  * подтягиваются IMPORTRANGE из файла данных ORDERS_SOURCE_ID, лист — по английскому
- * названию месяца «Табеля» (G5, можно переписать вручную). Цена за кг (G) вводится вручную,
+ * названию месяца и году «Табеля» (вида December_2026) (G5, можно переписать вручную). Цена за кг (G) — с листа «Цены»,
  * «всего» (H) = вес × цена × кол-во. Таблица — минимум ORDERS_MIN_ROWS строк; если в данных
  * строк больше, она растёт, а ИТОГО и подписанты сдвигаются вниз формулами (положение
  * считается в K5). Служебные ячейки — в J:O. Общая сумма — K7 (её берёт «Табель»).
+ * Цена за кг (G) берётся с листа «Цены» по заказчику (столбец L).
  */
 function buildOrdersSheet(sheet) {
   assertFormulasSupported(sheet);
@@ -824,7 +980,7 @@ function buildOrdersSheet(sheet) {
   sheet.getRange("C5").setValue(new Date()).setNumberFormat("dd.mm.yyyy").setHorizontalAlignment("left");
   sheet.getRange("F5").setValue("Лист данных:").setHorizontalAlignment("right");
   sheet.getRange("G5").setFormula(
-    '=CHOOSE(MONTH(' + T + '$AN$11),"January","February","March","April","May","June","July","August","September","October","November","December")'
+    '=CHOOSE(MONTH(' + T + '$AN$11),"January","February","March","April","May","June","July","August","September","October","November","December")&"_"&YEAR(' + T + '$AN$11)'
   ).setHorizontalAlignment("center");
   sheet.getRange("C6").setValue("Объем выполненных работ").setFontWeight("bold");
   sheet.getRange("B7").setFormula(
@@ -854,6 +1010,7 @@ function buildOrdersSheet(sheet) {
   var main = [];
   var hCol = [];
   var oCol = [];
+  var gCol = [];
   for (var r = first; r <= last; r++) {
     var idx = "ROW()-8";
     var isData = idx + "<=$K$3";
@@ -864,10 +1021,13 @@ function buildOrdersSheet(sheet) {
       '=IF(' + isData + ',1,"")',
       '=IF(' + isData + ',IFERROR(VALUE(INDEX($M$9:$M,' + idx + ')),0),IF(ROW()=$K$5,$K$6,""))',
     ]);
+    // цена за кг — с листа «Цены» по заказчику (столбец L); нет заказчика в списке — 0
+    gCol.push(['=IF(' + isData + ',IFERROR(N(VLOOKUP(TRIM(INDEX($L$9:$L,' + idx + ")),'" + SHEET_PRICES + "'!$A:$B,2,FALSE)),0),\"\")"]);
     hCol.push(['=IF(' + isData + ',$O' + r + ',IF(ROW()=$K$5,$K$7,""))']);
     oCol.push(['=IF(' + isData + ',N($F' + r + ')*N($G' + r + ')*N($E' + r + '),0)']);
   }
   sheet.getRange(first, 2, ORDERS_CAP, 5).setFormulas(main);
+  sheet.getRange(first, 7, ORDERS_CAP, 1).setFormulas(gCol);
   sheet.getRange(first, 8, ORDERS_CAP, 1).setFormulas(hCol);
   sheet.getRange(first, 15, ORDERS_CAP, 1).setFormulas(oCol);
 
@@ -1158,7 +1318,9 @@ function formatDateKey(date) {
 
 function formatIso(date) {
   if (Object.prototype.toString.call(date) !== "[object Date]") date = new Date(date);
-  return Utilities.formatDate(date, Session.getScriptTimeZone(), "yyyy-MM-dd'T'HH:mm:ss");
+  // С часовым поясом (+05:00): без него браузер читает время в своём поясе, и при несовпадении
+  // с поясом скрипта «запись новее» срабатывала ложно — отсюда лишние конфликты мастера и табельщика.
+  return Utilities.formatDate(date, Session.getScriptTimeZone(), "yyyy-MM-dd'T'HH:mm:ssXXX");
 }
 
 function isValidHours(value) {
@@ -1222,6 +1384,11 @@ function processRecord(rec, role) {
     return { uuid: rec.uuid, ok: false, error: "Табельщик может отмечать только сдельщиков" };
   }
 
+  // Выходные (воскресенья) правит только мастер/админ — граница на сервере.
+  if (role === "timekeeper" && new Date(rec.date + "T12:00:00Z").getUTCDay() === 0) {
+    return { uuid: rec.uuid, ok: false, error: "Выходной день (воскресенье) редактирует только мастер" };
+  }
+
   var value = rec.value;
   if (value !== "" && typeof value !== "number") {
     var codes = readCodes();
@@ -1235,7 +1402,9 @@ function processRecord(rec, role) {
     return { uuid: rec.uuid, ok: false, error: "Часы должны быть от 0 до 24 с шагом 0.5" };
   }
 
-  var who = Session.getActiveUser().getEmail() || "мастер";
+  // Автор — роль (мастер / табельщик): веб-приложение работает от одного аккаунта, по почте
+  // их не различить, а в окне конфликта нужно видеть, кто записал значение.
+  var who = role === "timekeeper" ? "табельщик" : "мастер";
   // Полдень UTC — защита от сдвига на соседний календарный день при несовпадении
   // часового пояса проекта и часового пояса таблицы (см. buildTabelSheet и DECISIONS.md).
   var date = new Date(rec.date + "T12:00:00Z");

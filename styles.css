@@ -190,6 +190,12 @@ main {
   font-weight: 600;
 }
 
+.all-eight--clear {
+  background: transparent;
+  color: var(--accent);
+  border: 1px solid var(--accent);
+}
+
 .person-list {
   display: flex;
   flex-direction: column;
