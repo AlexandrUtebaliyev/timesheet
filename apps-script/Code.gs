@@ -71,6 +71,7 @@ function onOpen() {
     .addItem("Сохранить другой месяц в архив", "archiveOtherMonth")
     .addItem("Пересоздать форму", "rebuildTabelSheet")
     .addItem("Обновить «Вредники»", "rebuildHarmfulSheet")
+    .addItem("Сохранить «Вредники» в архив", "archiveHarmful")
     .addItem("Пересоздать наряды", "rebuildOrdersSheet")
     .addItem("Обновить рамку нарядов", "refreshOrdersLayout")
     .addItem("Обновить заказчиков (цены)", "syncCustomers")
@@ -79,6 +80,11 @@ function onOpen() {
     refreshOrdersLayout(); // подогнать рамку «Нарядов» под текущее число строк данных
   } catch (err) {
     Logger.log("refreshOrdersLayout: " + err);
+  }
+  try {
+    refreshHarmfulSources(); // список источников «Вредников»: «Табель» и его архивы
+  } catch (err) {
+    Logger.log("refreshHarmfulSources: " + err);
   }
 }
 
@@ -1023,6 +1029,11 @@ function archiveMonth(ss) {
     archivedNames.push('"' + ordersName + '"');
   }
 
+  try {
+    refreshHarmfulSources(); // новый архив сразу появляется в списке источников «Вредников»
+  } catch (err) {
+    Logger.log("refreshHarmfulSources: " + err);
+  }
   return { ok: true, message: 'Месяц сохранён в скрытые листы ' + archivedNames.join(", ") + '. Открыть их можно через "Вид → Скрытые листы".' };
 }
 
@@ -1170,12 +1181,35 @@ function rebuildHarmfulSheet() {
   var ss = SpreadsheetApp.getActiveSpreadsheet();
   ensureParamsSheet(ss);
   var sheet = ss.getSheetByName(SHEET_HARMFUL);
+  var previousSource = null;
+  if (sheet) {
+    var ui = SpreadsheetApp.getUi();
+    var answer = ui.alert(
+      "Сохранить ведомость в архив?",
+      "Перед пересборкой «Вредники» сохранить текущую ведомость в архив (скрытый лист «Вредники_…»)?\n\n«Да» — сохранить и пересобрать.\n«Нет» — пересобрать без сохранения.\n«Отмена» — ничего не делать.",
+      ui.ButtonSet.YES_NO_CANCEL
+    );
+    if (answer === ui.Button.CANCEL || answer === ui.Button.CLOSE) return;
+    if (answer === ui.Button.YES) {
+      var res = archiveHarmfulSheet(ss);
+      if (!res.ok) {
+        var go = ui.alert("Архив не сохранён", res.message + "\n\nВсё равно пересобрать?", ui.ButtonSet.YES_NO);
+        if (go !== ui.Button.YES) return;
+      }
+    }
+    previousSource = String(sheet.getRange("E8").getValue());
+  }
   if (!sheet) {
     sheet = ss.insertSheet(SHEET_HARMFUL);
   } else {
     sheet.clear();
+    sheet.getRange(1, 1, sheet.getMaxRows(), sheet.getMaxColumns()).clearDataValidations(); // у Sheet такого метода нет
   }
   buildHarmfulSheet(sheet);
+  if (previousSource && ss.getSheetByName(previousSource)) {
+    sheet.getRange("E8").setValue(previousSource);
+    refreshHarmfulSources(sheet);
+  }
   ss.toast("Лист «Вредники» пересобран.");
 }
 
@@ -1188,12 +1222,15 @@ function rebuildHarmfulSheet() {
  */
 function buildHarmfulSheet(sheet) {
   assertFormulasSupported(sheet);
-  var harmful = readEmployees(true).filter(function (e) { return e.harmful; });
+  // Строк — по всем вредникам, включая неактивных: в архивном месяце они могут быть в табеле.
+  var harmful = readEmployees(false).filter(function (e) { return e.harmful; });
   var count = Math.max(harmful.length, 1);
-  var T = "'" + SHEET_TABEL + "'!";
   var E = SHEET_EMPLOYEES + "!";
-  var cond = 'TRIM(LOWER(' + E + '$D$2:$D$1000))="да",TRIM(LOWER(' + E + '$G$2:$G$1000))="да"';
-  var sortedNames = 'SORT(FILTER(TRIM(' + E + '$B$2:$B$1000),' + cond + '))';
+  // Источник часов — лист из E8: «Табель» или архив «Табель_Месяц_Год» (INDIRECT видит и скрытые листы).
+  var SRC = function (addr) { return 'INDIRECT("\'"&$E$8&"\'!' + addr + '")'; };
+  var harmNames = 'FILTER(TRIM(' + E + '$B$2:$B$1000),TRIM(LOWER(' + E + '$G$2:$G$1000))="да")';
+  // Вредники, которые есть в выбранном табеле (а не только в текущих активных «Сотрудниках»).
+  var sortedNames = 'SORT(FILTER(TRIM(' + SRC("B18:B200") + '),ARRAYFORMULA(ISNUMBER(MATCH(TRIM(' + SRC("B18:B200") + '),' + harmNames + ',0)))))';
 
   // Раскладка и оформление — как в «Вредники» исходного файла: шапка в столбце A с
   // объединениями, жёлтые ячейки месяца/периода, светло-жёлтая шапка таблицы, рамки.
@@ -1207,13 +1244,15 @@ function buildHarmfulSheet(sheet) {
   sheet.getRange("A6:C6").merge().setHorizontalAlignment("left").setVerticalAlignment("middle")
     .setFormula("=" + paramText("unit", "Подразделение: "));
   sheet.getRange("A8").setValue("Месяц");
+  sheet.getRange("D8").setValue("Источник:").setHorizontalAlignment("right").setFontWeight("bold");
+  sheet.getRange("E8:H8").merge().setValue(SHEET_TABEL).setBackground("#FFFF99").setFontWeight("bold").setHorizontalAlignment("center");
   sheet.getRange("C8").setFormula(
-    '=SWITCH(MONTH(' + T + '$AN$11),1,"январь",2,"февраль",3,"март",4,"апрель",5,"май",6,"июнь",7,"июль",8,"август",9,"сентябрь",10,"октябрь",11,"ноябрь",12,"декабрь")'
+    '=IFERROR(SWITCH(MONTH(' + SRC("AN11") + '),1,"январь",2,"февраль",3,"март",4,"апрель",5,"май",6,"июнь",7,"июль",8,"август",9,"сентябрь",10,"октябрь",11,"ноябрь",12,"декабрь"),"нет данных")'
   );
   sheet.getRange("A9").setValue("Период с (число месяца):");
   sheet.getRange("C9").setValue(1);
   sheet.getRange("D9").setValue("по (число месяца):").setHorizontalAlignment("right").setFontWeight("bold");
-  sheet.getRange("E9").setFormula("=DAY(EOMONTH(" + T + "$AN$11,0))");
+  sheet.getRange("E9").setFormula("=IFERROR(DAY(EOMONTH(" + SRC("AN11") + ",0)),31)");
   sheet.getRange("C8:C9").setBackground("#FFFF99").setFontWeight("bold").setHorizontalAlignment("center");
   sheet.getRange("E9").setBackground("#FFFF99").setFontWeight("bold").setHorizontalAlignment("center");
   sheet.getRange("A9").setFontWeight("bold");
@@ -1233,16 +1272,17 @@ function buildHarmfulSheet(sheet) {
 
   var first = 15;
   var last = first + count - 1;
-  var dayRow = T + "$D$14:$AH$14";
+  var dayRow = SRC("D14:AH14");
+  var ymSrc = 'YEAR(' + SRC("AN11") + '),MONTH(' + SRC("AN11") + ')';
   for (var r = first; r <= last; r++) {
     sheet.getRange("A" + r).setFormula('=IF(B' + r + '="","",' + (r - first + 1) + ")");
     sheet.getRange("B" + r).setFormula('=IFERROR(INDEX(' + sortedNames + ',' + (r - first + 1) + '),"")');
     sheet.getRange("C" + r).setFormula('=IFERROR(INDEX(FILTER(' + E + '$C$2:$C$1000,ARRAYFORMULA(TRIM(' + E + '$B$2:$B$1000))=B' + r + '),1),"")');
     // Табель: в строке 14 — даты, поэтому границы периода переводим в даты месяца.
     sheet.getRange("D" + r).setFormula(
-      '=IF(B' + r + '="","",IFERROR(SUMPRODUCT(ISNUMBER(INDEX(' + T + '$D$18:$AH$200,MATCH(B' + r + ',' + T + '$B$18:$B$200,0),0))' +
-      '*(' + dayRow + '>=DATE(YEAR(' + T + '$AN$11),MONTH(' + T + '$AN$11),$C$9))' +
-      '*(' + dayRow + '<=DATE(YEAR(' + T + '$AN$11),MONTH(' + T + '$AN$11),$E$9))),0))'
+      '=IF(B' + r + '="","",IFERROR(SUMPRODUCT(ISNUMBER(INDEX(' + SRC("D18:AH200") + ',MATCH(B' + r + ',' + SRC("B18:B200") + ',0),0))' +
+      '*(' + dayRow + '>=DATE(' + ymSrc + ',$C$9))' +
+      '*(' + dayRow + '<=DATE(' + ymSrc + ',$E$9))),0))'
     );
     sheet.getRange("F" + r).setFormula('=IF(B' + r + '="","",D' + r + "*" + paramNum("milk") + ")");
     sheet.setRowHeight(r, 20);
@@ -1269,6 +1309,52 @@ function buildHarmfulSheet(sheet) {
   sheet.getRange("B" + (totalRow + 8)).setValue("Дата");
 
   applyDefaultFont(sheet);
+  refreshHarmfulSources(sheet);
+}
+
+/**
+ * Выпадающий список «Источник» (E8): текущий «Табель» и все архивы «Табель_…» (в т.ч. скрытые).
+ * Обновляется при сборке, при открытии таблицы и после архивации месяца.
+ */
+function refreshHarmfulSources(sheet) {
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  sheet = sheet || ss.getSheetByName(SHEET_HARMFUL);
+  if (!sheet) return;
+  var names = [SHEET_TABEL];
+  ss.getSheets().forEach(function (sh) {
+    if (sh.getName().indexOf(SHEET_TABEL + "_") === 0) names.push(sh.getName());
+  });
+  var rule = SpreadsheetApp.newDataValidation().requireValueInList(names, true).setAllowInvalid(false).build();
+  sheet.getRange("E8").setDataValidation(rule);
+  if (names.indexOf(String(sheet.getRange("E8").getValue())) < 0) sheet.getRange("E8").setValue(SHEET_TABEL);
+}
+
+/**
+ * Сохраняет текущую ведомость «Вредники» значениями в скрытый лист «Вредники_Месяц_Год»
+ * (месяц — по выбранному источнику), чтобы подписанная ведомость не менялась после правок.
+ */
+function archiveHarmful() {
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var res = archiveHarmfulSheet(ss);
+  SpreadsheetApp.getUi().alert(res.message);
+}
+
+function archiveHarmfulSheet(ss) {
+  var sheet = ss.getSheetByName(SHEET_HARMFUL);
+  if (!sheet) return { ok: false, message: 'Лист "' + SHEET_HARMFUL + '" не найден.' };
+  var src = ss.getSheetByName(String(sheet.getRange("E8").getValue()));
+  var firstDay = src ? src.getRange("AN11").getValue() : null;
+  if (!(firstDay instanceof Date)) return { ok: false, message: "Не удалось определить месяц источника (E8)." };
+  var monthNames = ["Январь", "Февраль", "Март", "Апрель", "Май", "Июнь", "Июль", "Август", "Сентябрь", "Октябрь", "Ноябрь", "Декабрь"];
+  var name = SHEET_HARMFUL + "_" + monthNames[firstDay.getMonth()] + "_" + firstDay.getFullYear();
+  if (ss.getSheetByName(name)) return { ok: false, message: 'Лист "' + name + '" уже существует — ведомость уже в архиве.' };
+  SpreadsheetApp.flush();
+  var copy = sheet.copyTo(ss);
+  copy.setName(name);
+  copy.getDataRange().setValues(copy.getDataRange().getValues()); // формулы → значения
+  copy.getRange("E8").clearDataValidations();
+  copy.hideSheet();
+  return { ok: true, message: 'Ведомость сохранена в скрытый лист "' + name + '". Открыть: "Вид → Скрытые листы".' };
 }
 
 // ===================== чтение справочников =====================
