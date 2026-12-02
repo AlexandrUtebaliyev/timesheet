@@ -64,6 +64,10 @@ function onOpen() {
   SpreadsheetApp.getUi()
     .createMenu("Табель")
     .addItem("Сохранить месяц в архив", "archiveCurrentMonth")
+    .addItem("Печать: только сдельщики", "printPiecework")
+    .addItem("Печать: только окладные", "printSalaried")
+    .addItem("Печать: показать всех", "printAll")
+    .addSeparator()
     .addItem("Сохранить другой месяц в архив", "archiveOtherMonth")
     .addItem("Пересоздать форму", "rebuildTabelSheet")
     .addItem("Обновить «Вредники»", "rebuildHarmfulSheet")
@@ -729,6 +733,74 @@ function computeTabelLayout(firstEmployeeRow) {
 
   return { groups: groups, employeeCount: employees.length, totalRow: row };
 }
+
+/**
+ * Печать одной группы: скрывает строки остальных групп (сотрудники и их «Итого (…)») и
+ * общее «ИТОГО» — скрытые строки в печать не попадают. kind: "сдельная" | "оклад" | null
+ * (показать всё). Работает на активном листе, если он похож на табель (любое имя, в т.ч. архив «Табель_Месяц_Год»; архив
+ * скрыт — сначала «Вид → Скрытые листы» и открыть нужный). Группы определяются по подписям
+ * «Итого (…)» в столбце B, а не по текущему списку сотрудников, поэтому подходят и архивам,
+ * собранным при другом составе. После печати вернуть всё командой «Печать: показать всех».
+ */
+function showTabelGroup(kind) {
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var sheet = ss.getActiveSheet();
+  var parsed = parseTabelGroups(sheet);
+  if (!parsed) {
+    // активный лист — не табель (нет строк «Итого (…)» и «ИТОГО»): работаем с текущим «Табелем»
+    sheet = ss.getSheetByName(SHEET_TABEL);
+    parsed = sheet && parseTabelGroups(sheet);
+    if (!parsed) {
+      ss.toast("Не найдены строки «Итого (…)» и «ИТОГО» — откройте лист «Табель» или его архив.");
+      return;
+    }
+    ss.setActiveSheet(sheet);
+  }
+  var groups = parsed.groups;
+  var totalRow = parsed.totalRow;
+  var firstRow = parsed.firstRow;
+  sheet.showRows(firstRow, totalRow - firstRow + 1);
+  if (!kind) {
+    ss.toast("Лист «" + sheet.getName() + "»: показаны все группы.");
+    return;
+  }
+  var shown = groups.filter(function (g) { return g.kind === kind; })[0];
+  if (!shown) {
+    ss.toast("На листе нет такой группы сотрудников.");
+    return;
+  }
+  groups.forEach(function (g) {
+    if (g !== shown) sheet.hideRows(g.startRow, g.subtotalRow - g.startRow + 1);
+  });
+  sheet.hideRows(totalRow, 1); // общее ИТОГО при печати одной группы не нужно
+  ss.toast("Лист «" + sheet.getName() + "»: только «" + kind + "». Печать: Файл → Печать (Ctrl+P). Потом — «Печать: показать всех».");
+}
+
+// Группы листа-табеля по подписям в столбце B; null, если это не табель.
+function parseTabelGroups(sheet) {
+  var firstRow = 18;
+  if (sheet.getLastRow() < firstRow) return null;
+  var labels = sheet.getRange(firstRow, 2, sheet.getLastRow() - firstRow + 1, 1).getValues();
+  var groups = [];
+  var start = firstRow;
+  for (var i = 0; i < labels.length; i++) {
+    var text = String(labels[i][0]).trim();
+    var low = text.toLowerCase();
+    var row = firstRow + i;
+    if (low.indexOf("итого (") === 0) {
+      var k = low.indexOf("оклад") >= 0 ? "оклад" : low.indexOf("сдельн") >= 0 ? "сдельная" : "other";
+      groups.push({ kind: k, startRow: start, subtotalRow: row });
+      start = row + 1;
+    } else if (text === "ИТОГО") {
+      return groups.length ? { groups: groups, totalRow: row, firstRow: firstRow } : null;
+    }
+  }
+  return null;
+}
+
+function printPiecework() { showTabelGroup("сдельная"); }
+function printSalaried() { showTabelGroup("оклад"); }
+function printAll() { showTabelGroup(null); }
 
 /**
  * Копирует реальное форматирование (ширины столбцов, высоты строк, шрифты,
